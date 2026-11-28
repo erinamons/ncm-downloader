@@ -23,7 +23,7 @@ if not defined ANY goto :nopython
 echo [提示] 找到 Python 但缺少运行依赖，正在安装（首次需要几分钟）…
 echo        解释器：!ANY!
 "!ANY!" -m pip install --disable-pip-version-check -r requirements.txt
-"!ANY!" -c "import PyQt5" >nul 2>nul
+"!ANY!" -c "import PyQt5,qrcode" >nul 2>nul
 if errorlevel 1 goto :fail
 set "PY=!ANY!"
 goto :run
@@ -32,7 +32,7 @@ goto :run
 if defined PY goto :eof
 if not exist "%~1" goto :eof
 if not defined ANY set "ANY=%~1"
-"%~1" -c "import PyQt5" >nul 2>nul
+"%~1" -c "import PyQt5,qrcode" >nul 2>nul
 if errorlevel 1 goto :eof
 set "PY=%~1"
 goto :eof

@@ -439,7 +439,7 @@ def cmd_search(
 @app.command("url")
 def cmd_url(
     target: str = typer.Argument(..., help="歌曲链接或 id"),
-    level: str = typer.Option("exhigh", "--level", "-q", help="standard/higher/exhigh/lossless/hires"),
+    level: str = typer.Option("exhigh", "--level", "-q", help="standard/exhigh/lossless/hires/jyeffect/dolby/sky/jymaster"),
     cookie: str = typer.Option("", "--cookie"),
     json_out: bool = typer.Option(False, "--json", help="输出 JSON"),
 ) -> None:
@@ -988,11 +988,14 @@ def cmd_qualities(
     table.add_column("名称")
     table.add_column("说明")
     notes = {
-        "standard": "96k-128k，匿名可用",
-        "higher": "160k-192k，匿名可用",
-        "exhigh": "256k-320k，匿名可用",
-        "lossless": "FLAC，需账号权限",
-        "hires": "高采样率 FLAC，需账号权限",
+        "standard": "96k-128k，免费",
+        "exhigh": "极高 HQ，256k-320k，普通会员",
+        "lossless": "无损 SQ，FLAC，普通会员",
+        "hires": "Hi-Res 24bit FLAC，普通会员；只有部分专辑有，没有时回落无损",
+        "jyeffect": "高清臻音 Spatial Audio，2.6 Mbps FLAC，普通会员",
+        "dolby": "臻音全景声 Audio Vivid，av3a，SVIP；能下不能本机播",
+        "sky": "沉浸环绕声 Surround Audio，av3a，SVIP；能下不能本机播",
+        "jymaster": "超清母带 Master，4.4 Mbps FLAC，SVIP",
     }
     for level in QUALITY_ORDER:
         table.add_row(level, QUALITY_LABEL[level], notes[level])

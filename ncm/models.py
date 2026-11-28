@@ -4,24 +4,41 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
-QUALITY_ORDER = ["standard", "higher", "exhigh", "lossless", "hires"]
+# 档位按网易云客户端的实际分级排（标准免费；三档 VIP；三档 SVIP）。
+# 网易云的 Hi-Res 只有部分专辑有，没有时服务端会回落到无损
+# （AudioSource.degraded 会标出来，下载备注里写「这首歌没有 Hi-Res」）。
+QUALITY_ORDER = ["standard", "exhigh", "lossless", "hires", "jyeffect",
+                 "dolby", "sky", "jymaster"]
 
 QUALITY_LABEL = {
     "standard": "标准",
-    "higher": "较高",
     "exhigh": "极高",
     "lossless": "无损",
     "hires": "Hi-Res",
+    "jyeffect": "高清臻音",
+    "dolby": "臻音全景声",
+    "sky": "沉浸环绕声",
+    "jymaster": "超清母带",
 }
 
 # 各档位「合格」的最低实际码率，用于识别服务端静默降级
 QUALITY_FLOOR = {
     "standard": 96_000,
-    "higher": 160_000,
     "exhigh": 256_000,
     "lossless": 900_000,
-    "hires": 1_000_000,
+    "hires": 1_200_000,      # 24bit FLAC；很多专辑没有这一档，会回落到无损
+    "jyeffect": 1_500_000,
+    "dolby": 600_000,
+    "sky": 1_500_000,
+    "jymaster": 3_000_000,
 }
+
+# 反推标签时用的门槛：无损的「合格线」是 900k，但 692k 的 FLAC 也是无损，
+# 标成「极高」会让人以为自己下错了
+LABEL_FLOOR = dict(QUALITY_FLOOR, lossless=600_000)
+
+# 这几种编码 Qt / ffmpeg 解不了（av3a），能下不能本机播，播放时会自动改走联网
+UNDECODABLE = {"dolby", "sky"}
 
 
 def rank(level: str) -> int:
@@ -112,10 +129,21 @@ class AudioSource:
 
     @property
     def quality_label(self) -> str:
-        for level in reversed(QUALITY_ORDER):
-            if self.br >= QUALITY_FLOOR[level] * 0.9:
-                return QUALITY_LABEL[level]
-        return "低码率"
+        # 请求档位就是最准的答案：按码率反推会串档
+        # （高清臻音 3.04 Mbps 会被判成超清母带，因为母带门槛更低）
+        if self.req_level in QUALITY_LABEL and not self.degraded:
+            return QUALITY_LABEL[self.req_level]
+        # 降级了才按实际码率反推，挑「码率门槛最高且达标」的那一档。
+        # 沉浸声那两档是编码差异不是码率差异，不参与反推
+        best = ""
+        best_floor = 0.0
+        for level in QUALITY_ORDER:
+            if level in UNDECODABLE:
+                continue
+            need = LABEL_FLOOR[level] * 0.9
+            if self.br >= need and need >= best_floor:
+                best, best_floor = level, need
+        return QUALITY_LABEL[best] if best else "低码率"
 
     @classmethod
     def from_api(cls, raw: dict[str, Any], req_level: str) -> "AudioSource":

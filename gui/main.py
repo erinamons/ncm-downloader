@@ -47,6 +47,7 @@ from PyQt5.QtWidgets import (
     QGraphicsOpacityEffect,
     QGridLayout,
     QHBoxLayout,
+    QTabWidget,
     QHeaderView,
     QLabel,
     QMainWindow,
@@ -85,7 +86,9 @@ from ncm.downloader import (
     Downloader,
     TaskResult,
 )
-from ncm.models import QUALITY_LABEL, QUALITY_ORDER, Song
+from ncm.models import (
+    QUALITY_LABEL, QUALITY_ORDER, UNDECODABLE, Song, normalize_level,
+)
 from ncm.store import (
     FOLDER_LABELS,
     NAME_LABELS,
@@ -106,7 +109,9 @@ from gui.mockdata import MockData
 from gui.shadow import clip_outside_window, render_shadow
 from gui.style import BG, MUTED, PANEL, QSS
 from gui.table import FluidTable, TwoLineNameDelegate
-from gui.player import BUFFERING, LOADING, PAUSED, PLAYING, PlayerEngine, TopBar
+from gui.player import (
+    BUFFERING, LOADING, PAUSED, PLAYING, STOPPED, PlayerEngine, TopBar,
+)
 from gui.workers import BatchTask, Task
 
 # GUI 一起进程就开始记：导入这个模块就意味着界面要起来了。放在这里而不是
@@ -235,6 +240,26 @@ def default_download_dir() -> Path:
 
 # 底部操作栏按钮统一高度：设置、选择器、「下载选中」共用一个值，避免一高一低
 ACTION_BTN_H = 32
+# 档位后缀与说明：哪几档要会员，让用户在选之前就知道，而不是下完才发现被降级
+QUALITY_BADGE = {
+    "exhigh": " · VIP",
+    "lossless": " · VIP",
+    "hires": " · VIP",
+    "jyeffect": " · VIP",
+    "dolby": " · SVIP",
+    "sky": " · SVIP",
+    "jymaster": " · SVIP",
+}
+QUALITY_HINT = {
+    "standard": "128k 左右，免费也能拿",
+    "exhigh": "极高 HQ，320k，需要普通会员",
+    "lossless": "无损 SQ，FLAC，需要普通会员",
+    "hires": "Hi-Res 高解析 FLAC（24bit），需要普通会员；只有部分专辑有",
+    "jyeffect": "高清臻音 Spatial Audio，2.6 Mbps 级 FLAC，需要普通会员",
+    "dolby": "臻音全景声 Audio Vivid，av3a 编码：能下载，本机播不了（播放时自动改联网）",
+    "sky": "沉浸环绕声 Surround Audio，av3a 编码：能下载，本机播不了（播放时自动改联网）",
+    "jymaster": "超清母带 Master，4.4 Mbps 级 FLAC，需要 SVIP；单曲约 100 MB",
+}
 # 紧凑模式下把两个选择器压到刚够显示最长选项（Hi-Res / 仅缓存），给按钮让出宽度
 MINI_LEVEL_W = 80
 MINI_SOURCE_W = 80
@@ -250,6 +275,21 @@ QUEUE_EMPTY_H = 46
 # 空队列提示：标准窗口跟在标题下面；紧凑模式是卡内的一整行，左基线要对齐列表
 _QUEUE_HINT_STD_QSS = "color:#7a7a82; font-size:11px; padding:2px 2px 4px 2px;"
 _QUEUE_HINT_CARD_QSS = "color:#7f7f89; font-size:11.5px; padding-left:10px;"
+
+
+SETTINGS_TABS_QSS = """
+QTabWidget::pane { border: none; }
+QTabBar::tab {
+    background: transparent;
+    color: #96969e;
+    padding: 7px 14px;
+    margin-right: 2px;
+    border-bottom: 2px solid transparent;
+    font-size: 13px;
+}
+QTabBar::tab:hover { color: #d8d8dc; }
+QTabBar::tab:selected { color: #ffffff; border-bottom: 2px solid #e8554a; }
+"""
 
 
 def _bar_qss(color: str) -> str:
@@ -274,6 +314,8 @@ def _status_tone(text: str) -> str:
 class SettingsDialog(RoundDialog):
     """账号登录与下载参数。登录后音质上限由账号权限决定。"""
 
+    sig_account = pyqtSignal(object)   # 后台刷新账号信息的结果
+
     def __init__(
         self,
         settings: QSettings,
@@ -291,10 +333,37 @@ class SettingsDialog(RoundDialog):
         self.cache_dir = Path(cache_dir) if cache_dir else None
         self.changed = False
         self.dev_requested = False
+        self.sig_account.connect(self._on_account_refreshed)
 
         layout = self.body_layout
-        form = QFormLayout()
-        form.setSpacing(10)
+        # 设置项越加越多，一列排下来找不到东西：按用途分四页
+        tabs = QTabWidget(self)
+        tabs.setObjectName("settingsTabs")
+        tabs.setDocumentMode(True)
+        tabs.setStyleSheet(SETTINGS_TABS_QSS)
+        layout.addWidget(tabs, 1)
+
+        def make_page():
+            page = QWidget()
+            box = QVBoxLayout(page)
+            box.setContentsMargins(16, 14, 16, 14)
+            box.setSpacing(10)
+            lay = QFormLayout()
+            lay.setSpacing(10)
+            box.addLayout(lay)
+            box.addStretch(1)
+            return page, lay
+
+        page_account, form_account = make_page()
+        page_download, form_download = make_page()
+        page_cache, form_cache = make_page()
+        page_ui, form_ui = make_page()
+        tabs.addTab(page_account, "账号")
+        tabs.addTab(page_download, "下载")
+        tabs.addTab(page_cache, "缓存与播放")
+        tabs.addTab(page_ui, "界面")
+
+        form = form_account
 
         account_row = QHBoxLayout()
         account_row.setSpacing(8)
@@ -306,24 +375,29 @@ class SettingsDialog(RoundDialog):
         self.btn_logout = QPushButton("退出")
         self.btn_logout.clicked.connect(self._logout)
         account_row.addWidget(self.btn_logout)
+        # 会员状态只在登录那一刻存了一份，买了会员不重新登录还是旧的
+        self.btn_refresh_account = QPushButton("刷新")
+        self.btn_refresh_account.setToolTip("重新向服务器确认昵称和会员状态")
+        self.btn_refresh_account.clicked.connect(self._refresh_vip)
+        account_row.addWidget(self.btn_refresh_account)
         form.addRow("账号", account_row)
 
         self.workers = QSpinBox()
         self.workers.setRange(1, 8)
         self.workers.setValue(settings.value("workers", 4, type=int))
-        form.addRow("并发数", self.workers)
+        form_download.addRow("并发数", self.workers)
 
         self.to_mp3 = QCheckBox("把 m4a / flac 转成 mp3")
         self.to_mp3.setChecked(settings.value("to_mp3", False, type=bool))
         self.to_mp3.setToolTip(
             "转码按源码率上浮一档（如 96k AAC → 160k mp3），需要系统装有 ffmpeg"
         )
-        form.addRow("输出格式", self.to_mp3)
+        form_download.addRow("输出格式", self.to_mp3)
 
         # 转码能不能用直接写出来，别等用户勾了才发现失败
         self.ffmpeg_state = QLabel()
         self.ffmpeg_state.setObjectName("muted")
-        form.addRow("", self.ffmpeg_state)
+        form_download.addRow("", self.ffmpeg_state)
         self._refresh_ffmpeg_state()
 
         self.name_box = QComboBox()
@@ -333,7 +407,7 @@ class SettingsDialog(RoundDialog):
             max(0, self.name_box.findData(settings.value("name_pattern", "artist_title", type=str)))
         )
         style_combo(self.name_box)
-        form.addRow("文件名", self.name_box)
+        form_download.addRow("文件名", self.name_box)
 
         self.folder_box = QComboBox()
         for key, label in FOLDER_LABELS.items():
@@ -342,12 +416,12 @@ class SettingsDialog(RoundDialog):
             max(0, self.folder_box.findData(settings.value("folder_pattern", "artist_album", type=str)))
         )
         style_combo(self.folder_box)
-        form.addRow("分类", self.folder_box)
+        form_download.addRow("分类", self.folder_box)
 
         self.preview = QLabel()
         self.preview.setObjectName("muted")
         self.preview.setWordWrap(True)
-        form.addRow("", self.preview)
+        form_download.addRow("", self.preview)
 
         dir_row = QHBoxLayout()
         dir_row.setSpacing(8)
@@ -365,7 +439,7 @@ class SettingsDialog(RoundDialog):
             btn_pick.setEnabled(False)
             btn_pick.setToolTip("下载进行中，完成后才能改保存目录")
         dir_row.addWidget(btn_pick)
-        form.addRow("保存目录", dir_row)
+        form_download.addRow("保存目录", dir_row)
 
         cache_row = QHBoxLayout()
         cache_row.setSpacing(6)
@@ -392,7 +466,7 @@ class SettingsDialog(RoundDialog):
         )
         btn_report.clicked.connect(self._show_cache_report)
         cache_row.addWidget(btn_report)
-        form.addRow("缓存目录", cache_row)
+        form_cache.addRow("缓存目录", cache_row)
 
         # 本地音乐：下载目录固定包含，这里再挂一个装歌的文件夹
         saved_local = settings.value("local_dir", "", type=str)
@@ -419,7 +493,7 @@ class SettingsDialog(RoundDialog):
         btn_local_clear.setToolTip("只扫下载目录")
         btn_local_clear.clicked.connect(self._clear_local)
         local_row.addWidget(btn_local_clear)
-        form.addRow("本地音乐", local_row)
+        form_cache.addRow("本地音乐", local_row)
         self._refresh_local_text()
 
         # 未登录时听 VIP 歌会缓存成试听片段，登录后仍是残片；给个入口清掉
@@ -436,7 +510,7 @@ class SettingsDialog(RoundDialog):
         )
         btn_play_cache.clicked.connect(self._clear_play_cache)
         play_row.addWidget(btn_play_cache)
-        form.addRow("播放缓存", play_row)
+        form_cache.addRow("播放缓存", play_row)
 
         # 系统解码器不全的机器（N 版、精简版）无法直接解码 m4a/flac，给一个开关
         self.compat_play = QCheckBox("无法直接播放时自动转换")
@@ -448,7 +522,8 @@ class SettingsDialog(RoundDialog):
             "· 首次需要 1~3 秒，临时占用磁盘（约每分钟 10 MB）\n"
             "默认关闭；播放失败时状态栏会给出开启入口。"
         )
-        form.addRow("兼容播放", self.compat_play)
+        form_cache.addRow("兼容播放", self.compat_play)
+
 
         # 下载中断会留下 .part，默认保留是为了续传；用户想收空间得有个入口
         part_row = QHBoxLayout()
@@ -462,7 +537,7 @@ class SettingsDialog(RoundDialog):
         btn_clear_part.setToolTip("删掉保存目录下所有 .part，未下完的歌下次要从头下")
         btn_clear_part.clicked.connect(self._clear_parts)
         part_row.addWidget(btn_clear_part)
-        form.addRow("下载残留", part_row)
+        form_download.addRow("下载残留", part_row)
 
         # 客户端只留很有限的播放缓存，换歌可能把上一首删掉；开启后由我们自己留一份
         keep_row = QHBoxLayout()
@@ -486,7 +561,7 @@ class SettingsDialog(RoundDialog):
         btn_clear_store.setToolTip("删掉已保留的缓存歌曲")
         btn_clear_store.clicked.connect(self._clear_cache_store)
         keep_row.addWidget(btn_clear_store)
-        form.addRow("缓存存档", keep_row)
+        form_cache.addRow("缓存存档", keep_row)
         self.keep_cache.stateChanged.connect(lambda _=0: self._refresh_store_state())
         self._refresh_store_state()
 
@@ -503,7 +578,7 @@ class SettingsDialog(RoundDialog):
             "不勾：直接跳过，不会生成半截的文件。"
         )
         partial_row.addWidget(self.partial_fallback, 1)
-        form.addRow("未缓存完", partial_row)
+        form_cache.addRow("未缓存完", partial_row)
 
         self.startup_view = QComboBox()
         self.startup_view.addItem("标准窗口", "full")
@@ -516,7 +591,7 @@ class SettingsDialog(RoundDialog):
             "只决定下次启动时用哪种窗口；进来以后仍可用 Ctrl+M 随时切换"
         )
         style_combo(self.startup_view)
-        form.addRow("启动视图", self.startup_view)
+        form_ui.addRow("启动视图", self.startup_view)
 
         self.mini_queue = QComboBox()
         self.mini_queue.addItem("折叠面板（底部，可收起）", "panel")
@@ -532,7 +607,7 @@ class SettingsDialog(RoundDialog):
             "单行停靠：只占一行，点一下弹出明细。"
         )
         style_combo(self.mini_queue)
-        form.addRow("紧凑队列", self.mini_queue)
+        form_ui.addRow("紧凑队列", self.mini_queue)
 
         # 关闭行为：只影响点右上角 ×。最小化始终是普通最小化，不进托盘
         close_row = QHBoxLayout()
@@ -551,7 +626,7 @@ class SettingsDialog(RoundDialog):
         close_row.addWidget(self.close_tray)
         close_row.addWidget(self.close_quit)
         close_row.addStretch(1)
-        form.addRow("关闭主面板", close_row)
+        form_ui.addRow("关闭主面板", close_row)
 
         history_row = QHBoxLayout()
         history_row.setSpacing(8)
@@ -563,7 +638,7 @@ class SettingsDialog(RoundDialog):
         btn_history.setMinimumWidth(58)
         btn_history.clicked.connect(self._clear_history)
         history_row.addWidget(btn_history)
-        form.addRow("搜索历史", history_row)
+        form_ui.addRow("搜索历史", history_row)
 
         # 藏在这里：普通用户不会误点，出问题时能一步打开现场
         dev_row = QHBoxLayout()
@@ -580,9 +655,9 @@ class SettingsDialog(RoundDialog):
         )
         btn_dev.clicked.connect(self._open_devtools)
         dev_row.addWidget(btn_dev)
-        form.addRow("开发者", dev_row)
+        form_ui.addRow("开发者", dev_row)
 
-        layout.addLayout(form)
+        tabs.setCurrentIndex(0)
         self._refresh_dir_text()
         self._refresh_cache_text()
 
@@ -597,7 +672,7 @@ class SettingsDialog(RoundDialog):
         )
         hint.setObjectName("muted")
         hint.setWordWrap(True)
-        layout.addWidget(hint)
+        form_download.addRow(hint)
 
         # 便携版的配置、日志、缓存都在程序目录，反馈问题时要能一键找到
         link_row = QHBoxLayout()
@@ -609,7 +684,7 @@ class SettingsDialog(RoundDialog):
         btn_open_data.clicked.connect(self._open_data_dir)
         link_row.addWidget(btn_open_data)
         link_row.addStretch(1)
-        layout.addLayout(link_row)
+        form_ui.addRow(link_row)
 
         buttons = QDialogButtonBox(
             QDialogButtonBox.Ok | QDialogButtonBox.Cancel, self
@@ -626,8 +701,8 @@ class SettingsDialog(RoundDialog):
         layout.addWidget(buttons)
 
         self._refresh_account()
-        # 设置项越加越多，小屏幕上得能滚
-        self.make_scrollable(640)
+        # 分了四页之后每页都短了，框不用开那么高；小屏幕上仍可滚动
+        self.make_scrollable(560)
 
     def _refresh_account(self) -> None:
         if not auth.load_cookie():
@@ -642,7 +717,18 @@ class SettingsDialog(RoundDialog):
         self.btn_logout.setVisible(True)
 
     def _login(self) -> None:
-        from gui.login_dialog import LoginDialog
+        # qrcode 是打包时最容易漏的依赖：漏了这里会 import 失败，
+        # 异常在 Qt 槽里被吞掉，用户看到的就是「点了没反应」
+        try:
+            from gui.login_dialog import LoginDialog
+        except ImportError as exc:
+            MessageDialog.info(
+                self, "无法扫码登录",
+                f"缺少扫码所需的组件：{exc}\n\n"
+                "源码运行：pip install qrcode pillow\n"
+                "打包版：需要用装好 qrcode 的环境重新打包",
+            )
+            return
 
         dialog = LoginDialog(self)
         if dialog.exec_() == QDialog.Accepted:
@@ -655,6 +741,37 @@ class SettingsDialog(RoundDialog):
         # 让主窗口知道登录态没了，好把上一个账号的结果清掉
         self.logged_out = True
         self._refresh_account()
+
+    def _refresh_vip(self) -> None:
+        """重新查一次账号信息：买了会员、改了昵称，不用重新扫码。"""
+        cookie = auth.load_cookie()
+        if not cookie:
+            MessageDialog.info(self, "还没登录", "先扫码登录，再刷新会员状态。")
+            return
+        self.btn_refresh_account.setEnabled(False)
+        self.btn_refresh_account.setText("查询中…")
+
+        def work() -> None:
+            account = auth.fetch_account(cookie)
+            if account.user_id:
+                auth.save_login(cookie, account)
+                self.sig_account.emit(account)
+            else:
+                self.sig_account.emit(None)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_account_refreshed(self, account) -> None:
+        self.btn_refresh_account.setEnabled(True)
+        self.btn_refresh_account.setText("刷新")
+        if account is None:
+            MessageDialog.info(
+                self, "刷新失败",
+                "没能从服务器读到账号信息，可能是网络问题，或者登录状态已经失效。",
+            )
+            return
+        self._refresh_account()
+        self.changed = True
 
     def _refresh_preview(self) -> None:
         name_key = self.name_box.currentData()
@@ -978,6 +1095,15 @@ class SettingsDialog(RoundDialog):
             self._refresh_cache_text()
 
 
+def _playable(rate: int) -> int:
+    """这个档位本机能不能解码。
+
+    沉浸声在 .uc 头里是 6999 这种标记位，Qt 和 ffmpeg 都没有 av3a 解码器；
+    同一首歌既有沉浸声又有 128k 时，优先选能播的那个，别上去就失败。
+    """
+    return 0 if rate >= 1000 else 1
+
+
 class MainWindow(QMainWindow):
     SHADOW = 12    # 圆角窗口外留出的阴影/缩放边距
     RADIUS = 12
@@ -1033,6 +1159,8 @@ class MainWindow(QMainWindow):
         self.playlist: list[Song] = []
         self.play_index = -1
         self._repeat = self.settings.value("repeat", "list", type=str)
+        # 已经因为「解不了这个编码」自动改走联网播放过的歌，别来回重试
+        self._codec_fallback: set[int] = set()
         self._playing_id: int | None = None
         self._queue_songs: list[Song] = []
         self._batch_done = 0
@@ -1218,6 +1346,7 @@ class MainWindow(QMainWindow):
 
         body = QWidget()
         body.setObjectName("body")
+        self._body = body          # 悬浮播放条挂在内容区上，不压顶栏和状态栏
         outer = QVBoxLayout(body)
         # 底部必须留白：操作栏是最后一个元素，留 0 会直接压在状态栏分隔线上，
         # 与上方 spacing 不对称，看着整体下坠
@@ -1253,8 +1382,9 @@ class MainWindow(QMainWindow):
         for child in self.findChildren(QWidget):
             child.setMouseTracking(True)
         # 建完界面先按当前音源渲染一次：否则「音质」列会一直显到第一次搜索为止
+        # 音源是直接 setCurrentIndex 恢复的，那时信号还没连上，所以这里也要过一遍形态
+        self._apply_source_chrome()
         if self._is_local_view():
-            self._apply_source_chrome()
             self.on_load_local()
         else:
             self._apply_view()
@@ -1599,6 +1729,7 @@ class MainWindow(QMainWindow):
         self.player.finished.connect(self._on_play_finished)
         self.player.failed.connect(self._on_play_failed)
         self.player.notice.connect(lambda msg: self.status_label.setText(msg))
+        self._init_taskbar_pill()
 
         bar = self.topbar
         bar.play_pause.connect(self.player.toggle)
@@ -1749,7 +1880,6 @@ class MainWindow(QMainWindow):
             self._auto_rescanning = False
 
     def _cache_map(self) -> dict[int, object]:
-        """客户端缓存只在第一次需要时扫一遍。"""
         if self._cache_entries is None:
             entries: dict[int, object] = {}
             root = self.cache_dir
@@ -1764,7 +1894,8 @@ class MainWindow(QMainWindow):
                     # 直接置灰、连目录都不给开
                     old = entries.get(entry.song_id)
                     better = old is None or (
-                        (entry.complete, entry.covered) > (old.complete, old.covered)
+                        (_playable(entry.rate), entry.complete, entry.covered)
+                        > (_playable(old.rate), old.complete, old.covered)
                     )
                     if better:
                         entries[entry.song_id] = entry
@@ -2034,6 +2165,78 @@ class MainWindow(QMainWindow):
                 font.setBold(active)
                 name.setFont(font)
 
+    def _init_taskbar_pill(self) -> None:
+        """任务栏快捷播控。开关在主界面顶栏的图标上，状态存 settings。"""
+        self.pill = None
+        self.topbar.pill_toggled.connect(self._on_pill_toggled)
+        on = self.settings.value("taskbar_pill", False, type=bool)
+        self.topbar.set_pill_checked(on)
+        if on:
+            self._create_pill()
+
+    def _on_pill_toggled(self, on: bool) -> None:
+        self.settings.setValue("taskbar_pill", on)
+        self.topbar.set_pill_checked(on)
+        if on:
+            self._create_pill()
+            if self.pill is not None:
+                self.pill.show_now()      # 开了就立刻看得见，不用等播放
+            self.status_label.setText("已开启任务栏快捷播控")
+        else:
+            self._destroy_pill()
+            self.status_label.setText("已关闭任务栏快捷播控")
+
+    def _create_pill(self) -> None:
+        if self.pill is not None:
+            return
+        from gui.taskbar_pill import TaskbarPill
+
+        self.pill = TaskbarPill(self)
+        self.pill.closed.connect(lambda: self._on_pill_toggled(False))
+        # 上次拖到桌面上的位置
+        saved = self.settings.value("pill_pos", "", type=str)
+        if saved and "," in saved:
+            try:
+                px, py = (int(v) for v in saved.split(",", 1))
+                self.pill.set_custom_pos(px, py)
+            except ValueError:
+                pass
+        self.player.started.connect(self._on_pill_song)
+        self.player.cover_ready.connect(self.pill.set_cover)
+        self.player.state_changed.connect(self._on_pill_state)
+        if self.player.song is not None:
+            self._on_pill_song(self.player.song)
+
+    def _destroy_pill(self) -> None:
+        if self.pill is None:
+            return
+        pill, self.pill = self.pill, None
+        pill.hide()
+        for sig, slot in (
+            (self.player.started, self._on_pill_song),
+            (self.player.cover_ready, pill.set_cover),
+            (self.player.state_changed, self._on_pill_state),
+        ):
+            try:
+                sig.disconnect(slot)
+            except TypeError:
+                pass
+        pill.deleteLater()
+
+    def _on_pill_song(self, song: Song) -> None:
+        if self.pill is None:
+            return
+        self.pill.set_song(song)
+        self.pill.show_now()
+
+    def _on_pill_state(self, state: str) -> None:
+        if self.pill is None:
+            return
+        self.pill.set_playing(state == PLAYING)
+        # 开了开关就一直留着（没歌时显示「未在播放」），只有关开关才收起来
+        if state != STOPPED:
+            self.pill.show_now()
+
     def _on_play_started(self, song: Song) -> None:
         previous = self._playing_id
         self._playing_id = song.id
@@ -2089,12 +2292,22 @@ class MainWindow(QMainWindow):
         "format": "这首歌的音频格式系统不支持，暂时无法直接播放",
         "file": "音频文件无法读取，可能没有下载完整",
         "convert": "转换没有成功，文件可能不完整",
+        "codec": "这首歌是沉浸声等特殊编码，本机没有对应解码器",
         "network": "没能拿到播放地址，可能是网络中断或需要会员",
     }
 
     def _on_play_failed(self, _message: str, kind: str = "network") -> None:
         previous = self._playing_id
         self._playing_id = None
+        song = self.player.song
+        # 沉浸声这类编码本机根本解不了，转码也救不回来：直接改走联网播放，
+        # 别让用户对着「转换没有成功」发呆
+        if kind == "codec" and song is not None and song.id not in self._codec_fallback:
+            self._codec_fallback.add(song.id)
+            self.player.play_song(song, force_remote=True)
+            self.status_label.setText("这个音质本机解不了，已改用联网播放")
+            self._refresh_playing_rows(previous)
+            return
         text = self._PLAY_FAIL_TEXT.get(kind, "播放没能成功")
         link = 'style="color:#7aa7d8;text-decoration:none"'
         actions = []
@@ -2917,10 +3130,17 @@ class MainWindow(QMainWindow):
 
         self.level_box = QComboBox()
         for level in QUALITY_ORDER:
-            self.level_box.addItem(f"{QUALITY_LABEL[level]}", level)
-        saved = self.settings.value("level", "exhigh", type=str)
-        if saved in QUALITY_ORDER:
-            self.level_box.setCurrentIndex(QUALITY_ORDER.index(saved))
+            badge = QUALITY_BADGE.get(level, "")
+            self.level_box.addItem(
+                f"{QUALITY_LABEL[level]}{badge}", level
+            )
+            self.level_box.setItemData(
+                self.level_box.count() - 1, QUALITY_HINT.get(level, ""),
+                Qt.ToolTipRole,
+            )
+        # 老版本存过 higher（192k，现在没有这档）之类，别静默掉到「标准」
+        saved = normalize_level(self.settings.value("level", "exhigh", type=str))
+        self.level_box.setCurrentIndex(QUALITY_ORDER.index(saved))
         self.level_box.setToolTip("音质")
         self.level_box.setFixedHeight(ACTION_BTN_H)
         style_combo(self.level_box)
@@ -3729,9 +3949,14 @@ class MainWindow(QMainWindow):
             return
         self.btn_download.show()
         self.btn_rescan.hide()
-        self.level_box.show()
-        if not self._mini:
-            self.level_label.show()
+        if self._is_cache_view():
+            # 缓存里是什么音质就是什么，选下拉没有意义
+            self.level_label.hide()
+            self.level_box.hide()
+        else:
+            self.level_box.show()
+            if not self._mini:
+                self.level_label.show()
         self.input.setPlaceholderText(
             "搜索歌名或粘贴链接" if self._mini else "搜索歌名，或粘贴歌曲 / 歌单链接"
         )
@@ -4008,6 +4233,7 @@ class MainWindow(QMainWindow):
         for entry in entries:
             if entry.song_id in seen:
                 continue
+            seen.add(entry.song_id)      # 同一首歌可能有多个档位的 .uc，不记下来就会重复
             ordered.append(
                 details.get(entry.song_id)
                 or Song(entry.song_id, f"未识别曲目 {entry.song_id}", [], "")
@@ -4026,8 +4252,12 @@ class MainWindow(QMainWindow):
             )
             for song_id, item in index.items()
         }
+        # 音质列显示「实际会播的那个文件」的档位：同一首歌同时有沉浸声和 128k 时，
+        # 我们播的是能解码的那个，列表就不该标沉浸声
+        playing_map = self._cache_map()
         for entry in entries:
-            self._cache_rates.setdefault(entry.song_id, entry.rate_label)
+            picked = playing_map.get(entry.song_id) or entry
+            self._cache_rates.setdefault(entry.song_id, picked.rate_label)
 
         # 存档歌文件可能已不在客户端目录，用存档时间参与排序（与 mtime 同单位）
         for song_id, item in index.items():
@@ -4321,6 +4551,7 @@ class MainWindow(QMainWindow):
         for text, key, enabled in (
             ("播放", "play", True),
             ("仅播放此曲", "play_one", True),
+            ("歌曲详情…", "detail", True),
         ):
             action = menu.addAction(text)
             action.setData(key)
@@ -4396,7 +4627,9 @@ class MainWindow(QMainWindow):
             return
 
         key = chosen.data()
-        if key == "play":
+        if key == "detail":
+            self._show_song_details(song)
+        elif key == "play":
             self._play_from_list(self.songs, row)
         elif key == "play_one":
             self._play_from_list([song], 0)
@@ -4462,10 +4695,13 @@ class MainWindow(QMainWindow):
         # 估少一半会「检查通过但下到一半失败」，还不如按档位分开算
         per_song = {
             "standard": 8,
-            "higher": 12,
             "exhigh": 16,
             "lossless": 38,
-            "hires": 65,
+            "hires": 60,
+            "jyeffect": 66,      # 实测 2.6 Mbps / 3 分半的歌 65 MB 左右
+            "dolby": 22,         # av3a 832k，约 20 MB
+            "sky": 66,
+            "jymaster": 110,     # 4.4 Mbps，同样时长 108 MB
         }.get(self.level_box.currentData() or "", 16)
         need = len(songs) * per_song * 1024 * 1024 + 256 * 1024 * 1024
         if free >= need:
@@ -5263,6 +5499,127 @@ class MainWindow(QMainWindow):
             self.account_label.setText("未登录")
             self.account_label.setToolTip("在「设置」里扫码登录")
 
+    def _show_song_details(self, song: Song) -> None:
+        """右键「歌曲详情」：曲目信息 + 本机文件 + 音质，能复制。"""
+        from datetime import datetime
+
+        from gui.dialog import MessageDialog
+        from ncm.models import QUALITY_FLOOR, QUALITY_LABEL
+
+        path = self._song_path(song)
+        entry = self._cache_map().get(song.id)
+        row = None
+        try:
+            self._ensure_audio_store()
+            if self._audio_store is not None:
+                row = self._audio_store.get(song.id)
+        except Exception:  # noqa: BLE001
+            row = None
+
+        lines: list[str] = []
+        dlg = MessageDialog(self, "歌曲详情", "参数来自本机文件与下载记录，只读。", width=580)
+
+        # 路径没有空格，QLabel 会在任意字符处断行（「C:」后面就断），
+        # 在每个分隔符后插零宽空格，换行只发生在目录边界上
+        shown_path = ""
+        if path is not None:
+            shown_path = str(path).replace("\\", "\\" + "\u200b")
+
+        def block(title: str, pairs: list[tuple]):
+            dlg.add_heading(title)
+            card = dlg.add_card()
+            for item in pairs:
+                key, value = item[0], item[1]
+                hint = item[2] if len(item) > 2 else ""
+                opts = item[3] if len(item) > 3 else {}
+                if value in ("", None):
+                    continue
+                # value_width 一旦给了就不开自动换行，长路径才不会被折成两行
+                dlg.add_row(card, key, value, hint or "", **opts)
+                lines.append(f"{key}: {value}")
+            return card
+
+        block("曲目", [
+            ("曲名", song.name, ""),
+            ("歌手", song.artist_text, ""),
+            ("专辑", song.album or "", ""),
+            ("时长", song.duration_text, ""),
+            ("歌曲 ID", str(song.id), "music.163.com/song?id=" + str(song.id)),
+        ])
+
+        source = "—"
+        fmt = br_text = size_text = ""
+        if path is not None:
+            suffix = path.suffix.lower()
+            if suffix == ".uc":
+                source = "客户端缓存"
+            elif row is not None and Path(row.get("path", "")) == path:
+                source = "已下载"
+            elif self._local_paths.get(song.id) == path:
+                source = "本地音乐目录"
+            else:
+                source = "缓存存档"
+            fmt = suffix.lstrip(".")
+            if suffix == ".uc" and entry is not None:
+                try:
+                    fmt = f"{cache_mod.peek(entry.path)}（解密后）"
+                except Exception:  # noqa: BLE001
+                    pass
+            try:
+                size_text = _fmt_size(path.stat().st_size)
+            except OSError:
+                pass
+        elif entry is not None:
+            source = "客户端缓存"
+            fmt = entry.path.suffix.lstrip(".")
+
+        if row is not None and row.get("br"):
+            br_text = f"{int(row['br']) // 1000} kbps"
+        elif entry is not None and 0 < entry.rate < 999:
+            br_text = f"{entry.rate} kbps"
+
+        quality = ""
+        if entry is not None:
+            quality = entry.rate_label
+        elif row is not None and row.get("br"):
+            best = ""
+            best_floor = 0.0
+            for level in QUALITY_ORDER:
+                need = QUALITY_FLOOR[level] * 0.9
+                if int(row["br"]) >= need and need >= best_floor:
+                    best, best_floor = level, need
+            quality = QUALITY_LABEL[best] if best else ""
+
+        card_file = block("音质与文件", [
+            ("音质", quality, "按 .uc 头或下载记录判定"),
+            ("码率", br_text, ""),
+            ("格式", fmt, ""),
+            ("大小", size_text, ""),
+            ("来源", source, "未解密" if str(path).lower().endswith(".uc") else ""),
+        ])
+        if shown_path:
+            val = dlg.add_row(card_file, "文件", shown_path, "")
+            val.setToolTip(str(path))
+            lines.append(f"文件: {path}")
+
+        if entry is not None:
+            covered, total = cache_mod.coverage(entry)
+            pct = f"已缓存 {covered / total * 100:.0f}%" if total else ""
+            block("客户端缓存", [
+                ("状态", "完整" if entry.complete else "未完成", pct),
+                ("文件", entry.path.name, ""),
+                ("修改时间",
+                 datetime.fromtimestamp(entry.mtime).strftime("%Y-%m-%d %H:%M")
+                 if entry.mtime else "", ""),
+            ])
+
+        if lines:
+            dlg.add_button("复制全部",
+                           action=lambda: QApplication.clipboard().setText("\n".join(lines)))
+        dlg.add_button("好", primary=True)
+        dlg.finish()
+        dlg.exec_()
+
     def _song_path(self, song: Song) -> Path | None:
         """这首歌在本机的文件：本地音乐 → 已下载 → 缓存存档 → 客户端缓存。
 
@@ -5315,7 +5672,13 @@ class MainWindow(QMainWindow):
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.out_dir)))
 
     def _on_level_changed(self) -> None:
-        self.settings.setValue("level", self.level_box.currentData())
+        level = self.level_box.currentData()
+        self.settings.setValue("level", level)
+        if level in UNDECODABLE:
+            # 这两档是 av3a，能下不能本机播，先说清楚，别等下完才发现
+            self.status_label.setText(
+                f"{QUALITY_LABEL.get(level, level)}是 av3a 编码：能下载，本机播放会自动改走联网"
+            )
 
     def _on_source_changed(self) -> None:
         key = self.source_box.currentData()

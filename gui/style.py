@@ -12,7 +12,7 @@ ACCENT_HOVER = "#f0655a"
 # Qt 的 QSS 不支持用 border 画三角，只能用图片；用绝对路径避免受工作目录影响
 _ASSET_DIR = Path(__file__).parent / "assets"
 _ARROW = (_ASSET_DIR / "arrow_down.png").as_posix()
-_CHECK = (_ASSET_DIR / "check.png").as_posix()
+_CHECK = (_ASSET_DIR / "check.svg").as_posix()
 
 
 def scrollbar_qss(
@@ -159,7 +159,7 @@ QCheckBox::indicator {{
     width: 14px;
     height: 14px;
     border: 1px solid #4a4a52;
-    border-radius: 3px;
+    border-radius: 4px;
     background: {PANEL};
 }}
 QCheckBox::indicator:hover {{
@@ -177,7 +177,7 @@ QRadioButton::indicator {{
     width: 14px;
     height: 14px;
     border: 1px solid #4a4a52;
-    border-radius: 7px;
+    border-radius: 8px;
     background: {PANEL};
 }}
 QRadioButton::indicator:hover {{

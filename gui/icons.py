@@ -31,6 +31,12 @@ def pixmap(name: str, color: str = "#d8d8dc", size: int = 20) -> QPixmap:
         return QPixmap()
 
     svg = path.read_text(encoding="utf-8").replace("currentColor", color)
+    # 24 画布的 2px 描边缩到 14px 显示只剩 1.2px，抗锯齿一糊就发灰。
+    # 小尺寸按比例加粗一点，视觉粗细才和 20px 时一致。
+    if size <= 12:
+        svg = svg.replace('stroke-width="2"', 'stroke-width="2.9"')
+    elif size <= 16:
+        svg = svg.replace('stroke-width="2"', 'stroke-width="2.4"')
     renderer = QSvgRenderer(QByteArray(svg.encode("utf-8")))
     if not renderer.isValid():
         return QPixmap()

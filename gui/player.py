@@ -424,7 +424,12 @@ class PlayerEngine(QObject):
             trace("播放", "兼容转换", "fail", (time.perf_counter() - started) * 1000,
                   {"file": path.name, "error": type(exc).__name__})
             if token == self._token:
-                self._safe(self.failed, "转换失败", "convert")
+                detail = str(exc)
+                # 沉浸声（av3a）这类编码 ffmpeg 根本没有解码器，
+                # 说「文件不完整」会误导人——文件是完整的，只是解不了
+                kind = "codec" if ("no decoder" in detail or "unknown codec" in detail
+                                   or "av3a" in detail) else "convert"
+                self._safe(self.failed, detail, kind)
                 self._safe(self.state_changed, STOPPED)
             return
         trace("播放", "兼容转换", "ok", (time.perf_counter() - started) * 1000,
@@ -598,6 +603,7 @@ class TopBar(QWidget):
     seeked = pyqtSignal(int)
     volume_changed = pyqtSignal(int)
     repeat_changed = pyqtSignal(str)
+    pill_toggled = pyqtSignal(bool)   # 任务栏快捷播控开关
 
     def __init__(self, window, title: str, parent=None):
         super().__init__(parent)
@@ -692,6 +698,14 @@ class TopBar(QWidget):
         self.btn_repeat = self._icon_button("repeat", REPEAT_TIP["list"], self._cycle_repeat, 18)
         row.addWidget(self.btn_repeat)
 
+        # 任务栏快捷播控的开关。放在这儿是为了「一眼能看到、一下能关」，
+        # 不必翻设置；状态存 settings，下次启动照旧
+        self.btn_pill = self._icon_button(
+            "picture-in-picture-2", "任务栏快捷播控", self._toggle_pill, 18)
+        self.btn_pill.setObjectName("barButton")
+        self.btn_pill.setCheckable(True)
+        row.addWidget(self.btn_pill)
+
         row.addSpacing(8)
         self.btn_mini = self._icon_button("minimize-2", "紧凑模式（Ctrl+M）", self.toggle_mini.emit, 20)
         row.addWidget(self.btn_mini)
@@ -709,6 +723,13 @@ class TopBar(QWidget):
         self._sync_play_icon()
 
     # ---------------- 子控件工厂 ----------------
+
+    def _toggle_pill(self) -> None:
+        self.pill_toggled.emit(self.btn_pill.isChecked())
+
+    def set_pill_checked(self, on: bool) -> None:
+        self.btn_pill.setChecked(on)
+        self.btn_pill.setToolTip("任务栏快捷播控（已开启）" if on else "任务栏快捷播控")
 
     def _icon_button(self, name: str, tip: str, slot, size: int) -> QPushButton:
         btn = QPushButton()

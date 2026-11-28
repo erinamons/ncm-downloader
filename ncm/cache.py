@@ -25,7 +25,16 @@ _XOR_TABLE = bytes(i ^ 0xA3 for i in range(256))
 _CHUNK = 4 * 1024 * 1024
 
 # 客户端档位 -> 大致规格，仅用于展示
-RATE_LABEL = {96: "96k", 128: "128k", 192: "192k", 320: "320k", 999: "无损"}
+# .uc 头里的 rate 不一定是真实码率：999 是无损的标记位，6999 是沉浸声的。
+# 认得的直接给档位名，认不得的才退回「NNNk」。
+RATE_LABEL = {
+    96: "标准",
+    128: "标准",
+    192: "较高",
+    320: "极高",
+    999: "无损",
+    6999: "沉浸声",
+}
 
 
 @dataclass(slots=True)
@@ -41,7 +50,11 @@ class CacheEntry:
 
     @property
     def rate_label(self) -> str:
-        return RATE_LABEL.get(self.rate, f"{self.rate}k")
+        label = RATE_LABEL.get(self.rate)
+        if label:
+            return label
+        # 大于 1000 的多半又是某种标记位，别把 6999 这种数字当码率摆出来
+        return f"{self.rate}k" if 0 < self.rate < 1000 else "未知音质"
 
 
 def candidate_dirs() -> list[Path]:

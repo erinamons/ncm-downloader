@@ -14,7 +14,7 @@ import requests
 from . import cache as cache_mod
 from . import transcode
 from .backend import Backend, BackendError
-from .models import AudioSource, Song
+from .models import QUALITY_LABEL, AudioSource, Song
 from .store import DEFAULT_TEMPLATE, Store, render_template
 from .trace import trace
 from .tagger import merge_lyrics, write_tags
@@ -206,9 +206,12 @@ class Downloader:
             )
         return src
 
+    _EXT_FIX = {"av3a": "m4a"}      # 沉浸声是 MP4 容器里的 av3a 轨道
+
     def _target_path(self, song: Song, src: AudioSource) -> Path:
         rel = render_template(self.template, song, src.quality_label)
         ext = (src.ext or "mp3").lower()
+        ext = self._EXT_FIX.get(ext, ext)
         name = str(rel)
         # 不能用 with_suffix，曲名里带 "." 会把后半截当成后缀吃掉
         if not name.lower().endswith("." + ext):
@@ -239,7 +242,7 @@ class Downloader:
             target.replace(renamed)
             target = renamed
 
-        target, extra = self._maybe_transcode(target)
+        target, extra = self._maybe_transcode(target, target.suffix.lstrip('.'))
         note = extra + self._tag(target, song)
         size = target.stat().st_size
         # 缓存拿不到精确码率，记 0 表示来源为本地，不参与接口音质比较
@@ -306,7 +309,9 @@ class Downloader:
 
         target = self._target_path(song, src)
         if target.exists() and not self.force:
-            self.store.record(song.id, src.br, src.ext, target, target.stat().st_size)
+            # 记实际落盘的后缀：av3a 存成 .m4a，记 av3a 会和文件名对不上
+            self.store.record(song.id, src.br, target.suffix.lstrip("."), target,
+                              target.stat().st_size)
             return TaskResult(
                 song, SKIPPED, path=target, br=src.br, quality=src.quality_label,
                 message="文件已存在",
@@ -347,9 +352,10 @@ class Downloader:
 
         note = "（缓存未完整，已联网补齐）" if partial else ""
         if src.degraded:
-            note += f"（请求 {self.level}，实得 {src.br // 1000}k）"
+            want = QUALITY_LABEL.get(self.level, self.level)
+            note += f"（这首歌没有 {want}，实得 {src.br // 1000}k）"
         t0 = time.perf_counter()
-        target, extra = self._maybe_transcode(target)
+        target, extra = self._maybe_transcode(target, src.ext)
         if extra:
             trace("下载", "转码", "ok", (time.perf_counter() - t0) * 1000, group=group,
                   detail={"song": song.id})
@@ -423,10 +429,13 @@ class Downloader:
                         on_progress(done, total)
         return total
 
-    def _maybe_transcode(self, target: Path) -> tuple[Path, str]:
+    def _maybe_transcode(self, target: Path, src_ext: str = "") -> tuple[Path, str]:
         """按需把非 mp3 容器转成 mp3，返回 (新路径, 附加说明)。"""
         if not self.to_mp3 or target.suffix.lower() == ".mp3":
             return target, ""
+        if (src_ext or "").lower() == "av3a":
+            # 本机没有 av3a 解码器，让 ffmpeg 去转只会报一句看不懂的错
+            return target, "；av3a 编码本机解不了，没有转 mp3"
         src_br = transcode.probe_bitrate(target)
         try:
             new_path = transcode.to_mp3(target, bitrate=self.mp3_bitrate)

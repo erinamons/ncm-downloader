@@ -240,7 +240,7 @@ class LocalBackend:
         return songs
 
     def song_url(self, song_id: int, level: str = "exhigh") -> AudioSource:
-        encode = "flac" if level in ("lossless", "hires") else "mp3"
+        encode = "mp3" if level in ("standard", "higher", "exhigh") else "flac"
         data = self._weapi(
             "/weapi/song/enhance/player/url/v1",
             {"ids": f"[{song_id}]", "level": level, "encodeType": encode},

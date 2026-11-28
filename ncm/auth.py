@@ -36,7 +36,8 @@ class Account:
     def vip_text(self) -> str:
         if self.vip_type <= 0:
             return "非会员"
-        return "黑胶 VIP" if self.vip_type >= 10 else "会员"
+        # 接口里 11 = 黑胶 VIP，10 = 普通会员（profile 里的 110/100 是同一回事）
+        return "黑胶 VIP" if self.vip_type >= 11 else "会员"
 
 
 def config_dir() -> Path:
@@ -184,8 +185,19 @@ def fetch_account(cookie: str) -> Account:
         return Account()
     profile = data.get("profile") or {}
     account = data.get("account") or {}
+    # account.vipType 和 profile.vipType 口径不同（11 vs 110），取两者里更高的，
+    # 只看 account 的话有些账号会拿到 0，界面就一直显示「非会员」
+    level = 0
+    for raw in (account.get("vipType") or 0, profile.get("vipType") or 0):
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if value >= 100:
+            value //= 10
+        level = max(level, value)
     return Account(
         nickname=profile.get("nickname") or "",
         user_id=int(profile.get("userId") or account.get("id") or 0),
-        vip_type=int(account.get("vipType") or profile.get("vipType") or 0),
+        vip_type=level,
     )
